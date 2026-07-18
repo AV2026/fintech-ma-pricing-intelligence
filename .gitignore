@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.env
+database/deals.db
+data/raw_filings/*
+!data/raw_filings/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+outputs/*
+!outputs/.gitkeep
+.DS_Store
+.venv/

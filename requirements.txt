@@ -1,0 +1,12 @@
+pandas
+requests
+beautifulsoup4
+lxml
+statsmodels
+scikit-learn
+matplotlib
+streamlit
+anthropic
+python-dotenv
+schedule
+reportlab
