@@ -6,6 +6,7 @@ data/raw_filings/, preserving a predictable naming convention so
 filing_parser.py can find them deterministically.
 """
 
+import hashlib
 import re
 import time
 from pathlib import Path
@@ -29,21 +30,22 @@ def build_local_path(acquirer: str, target: str, form_type: str,
                       filing_url: str) -> Path:
     """
     Deterministic local filename, e.g.:
-    data/raw_filings/ACQUIRER_TARGET_S-4_0001185185-26-000166.htm
+    data/raw_filings/ACQUIRER_TARGET_S-4_000118518526000166.htm
 
-    Pulls the accession number from the EDGAR URL path itself
-    (the 18-digit folder segment, e.g. .../data/1419275/000118518526000166/...)
+    Pulls the accession number from the EDGAR URL path itself (the
+    18-digit folder segment, e.g. .../data/1419275/000118518526000166/...)
     rather than assuming a dashed format — EDGAR document URLs do not
     include dashes in that segment.
+
+    If no accession number can be parsed (should be rare), falls back to
+    a short hash of the full URL rather than a fixed placeholder string,
+    so two different filings can never silently collide into the same
+    local filename.
     """
     acc_match = re.search(r"/(\d{18})/", filing_url or "")
     accession = acc_match.group(1) if acc_match else None
 
     if not accession:
-        # Fallback: hash the full URL so we NEVER silently collapse two
-        # different filings into the same filename just because we
-        # couldn't parse an accession number.
-        import hashlib
         accession = hashlib.sha1((filing_url or "").encode()).hexdigest()[:12]
 
     acquirer_slug = _slugify(acquirer)
@@ -52,6 +54,7 @@ def build_local_path(acquirer: str, target: str, form_type: str,
 
     filename = f"{acquirer_slug}_{target_slug}_{form_slug}_{accession}.htm"
     return RAW_FILINGS_DIR / filename
+
 
 def download_filing(filing_url: str, dest_path: Path,
                      user_agent: str, max_retries: int = MAX_RETRIES) -> bool:
@@ -88,6 +91,10 @@ def download_filing(filing_url: str, dest_path: Path,
                 if "html" not in content_type and "text" not in content_type:
                     print(f"  FAIL (content-type={content_type!r}): {filing_url}")
                     return False
+                if len(resp.content) == 0:
+                    print(f"  FAIL (empty response body, attempt {attempt}/{max_retries}): {filing_url}")
+                    time.sleep(2 ** attempt)
+                    continue
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
                 dest_path.write_bytes(resp.content)
                 print(f"  OK: {dest_path.name} ({len(resp.content):,} bytes)")
