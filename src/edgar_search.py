@@ -1,15 +1,19 @@
 """
-Module 1 — SEC EDGAR Deal Discovery
+Module 1 — SEC EDGAR Deal Discovery (v2 — tiered filtering)
 
-Automatically search SEC EDGAR full-text search for fintech M&A
-transactions (S-4, 8-K, DEFM14A) filed in a given date range.
+Two-tier discovery, since raw keyword search is too noisy:
 
-100% FREE — no API key required. SEC only requires a descriptive
-User-Agent header identifying you on every request.
+  TIER 1 (form-guaranteed): S-4 and DEFM14A filings are, by SEC rule,
+  always merger/acquisition documents. A fintech keyword hit here is
+  reliably a real deal — no extra filtering needed.
 
-Full text search only indexes filings from 2001 onward, and is rate
-limited to roughly 10 requests/second — SEC_RATE_LIMIT_SECONDS below
-keeps us well under that even during a large backfill.
+  TIER 2 (keyword-filtered): 8-Ks are used for everything (earnings,
+  exec changes, routine disclosures), so a fintech keyword alone isn't
+  enough. We additionally AND a merger-signal phrase into the query
+  itself, so EDGAR's own search only returns 8-Ks that mention BOTH a
+  fintech term AND actual merger language.
+
+100% FREE — no API key required, just a descriptive User-Agent.
 """
 
 import time
@@ -20,7 +24,10 @@ from typing import Optional
 import requests
 
 EDGAR_FULL_TEXT_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
-TARGET_FORMS = ["S-4", "8-K", "DEFM14A"]
+
+TIER1_FORMS = ["S-4", "DEFM14A"]
+TIER2_FORMS = ["8-K"]
+
 FINTECH_KEYWORDS = [
     "payments",
     "fintech",
@@ -30,8 +37,16 @@ FINTECH_KEYWORDS = [
     "neobank",
     "payment processing",
 ]
-SEC_RATE_LIMIT_SECONDS = 0.15  # ~6-7 req/sec, safely under SEC's guidance
-RESULTS_PER_PAGE = 10  # fixed by the EDGAR full text search API
+
+MERGER_SIGNAL_PHRASES = [
+    "merger agreement",
+    "agreement and plan of merger",
+    "definitive agreement",
+    "to be acquired",
+]
+
+SEC_RATE_LIMIT_SECONDS = 0.15
+RESULTS_PER_PAGE = 10
 
 
 @dataclass
@@ -39,43 +54,38 @@ class DealCandidate:
     """A single candidate M&A transaction discovered on EDGAR."""
     acquirer: Optional[str] = None
     target: Optional[str] = None
-    announcement_date: Optional[str] = None  # ISO string, e.g. "2024-01-15"
+    announcement_date: Optional[str] = None
     filing_url: Optional[str] = None
     form_type: Optional[str] = None
     industry: Optional[str] = None
-    deal_status: Optional[str] = None  # announced / completed / terminated
+    deal_status: Optional[str] = None
     cik_acquirer: Optional[str] = None
     cik_target: Optional[str] = None
+    match_tier: Optional[str] = None  # "form_guaranteed" or "keyword_filtered"
     raw_hit: dict = field(default_factory=dict)
 
 
-def search_edgar_full_text(query: str, user_agent: str,
-                            forms: list[str] = TARGET_FORMS,
-                            start_date: Optional[date] = None,
-                            end_date: Optional[date] = None,
-                            max_results: int = 100) -> list[dict]:
-    """
-    Queries the EDGAR full-text search API for filings matching `query`,
-    restricted to `forms` and an optional date range. Handles pagination
-    automatically up to max_results.
-
-    Returns a list of raw "hit" dicts as returned by the API.
-    """
+def _validate_user_agent(user_agent: str) -> None:
     if not user_agent or "example.com" in user_agent:
         raise ValueError(
             "You must set a real SEC_USER_AGENT (your name + email) "
-            "before querying EDGAR. See config.py."
+            "before querying EDGAR."
         )
 
+
+def search_edgar_full_text(query: str, user_agent: str,
+                            forms: list[str],
+                            start_date: Optional[date] = None,
+                            end_date: Optional[date] = None,
+                            max_results: int = 50) -> list[dict]:
+    """Queries the EDGAR full-text search API, paginated, up to max_results."""
+    _validate_user_agent(user_agent)
     headers = {"User-Agent": user_agent}
     all_hits: list[dict] = []
     offset = 0
 
     while len(all_hits) < max_results:
-        params = {
-            "q": query,
-            "forms": ",".join(forms),
-        }
+        params = {"q": query, "forms": ",".join(forms)}
         if start_date:
             params["dateRange"] = "custom"
             params["startdt"] = start_date.isoformat()
@@ -85,46 +95,28 @@ def search_edgar_full_text(query: str, user_agent: str,
         if offset:
             params["from"] = offset
 
-        response = requests.get(
-            EDGAR_FULL_TEXT_SEARCH_URL,
-            headers=headers,
-            params=params,
-            timeout=15,
-        )
+        response = requests.get(EDGAR_FULL_TEXT_SEARCH_URL, headers=headers,
+                                 params=params, timeout=15)
         response.raise_for_status()
         payload = response.json()
 
         hits = payload.get("hits", {}).get("hits", [])
         if not hits:
             break
-
         all_hits.extend(hits)
         offset += RESULTS_PER_PAGE
 
         total_available = payload.get("hits", {}).get("total", {}).get("value", 0)
         if offset >= total_available:
             break
-
         time.sleep(SEC_RATE_LIMIT_SECONDS)
 
     return all_hits[:max_results]
 
 
-def classify_as_fintech(display_names: list[str], form_snippet: str = "") -> bool:
-    """
-    Lightweight keyword classifier — coarse first-pass filter. Will have
-    false positives/negatives; Module 2 + a SIC-code cross-check refines
-    this later.
-    """
-    haystack = " ".join(display_names).lower() + " " + form_snippet.lower()
-    return any(keyword in haystack for keyword in FINTECH_KEYWORDS)
-
-
-def _hit_to_candidate(hit: dict) -> DealCandidate:
-    """Converts one raw EDGAR full-text search hit into a DealCandidate."""
+def _hit_to_candidate(hit: dict, match_tier: str) -> DealCandidate:
     source = hit.get("_source", {})
     display_names = source.get("display_names", [])
-
     acquirer = display_names[0] if len(display_names) > 0 else None
     target = display_names[1] if len(display_names) > 1 else None
 
@@ -144,42 +136,58 @@ def _hit_to_candidate(hit: dict) -> DealCandidate:
         filing_url=filing_url,
         form_type=source.get("root_form") or source.get("form"),
         cik_acquirer=cik,
+        deal_status="announced",
+        match_tier=match_tier,
         raw_hit=hit,
     )
 
 
 def discover_fintech_deals(start_date: date, end_date: date,
                             user_agent: str,
-                            max_results_per_keyword: int = 50) -> list[DealCandidate]:
+                            max_results_per_query: int = 20) -> list[DealCandidate]:
     """
-    Orchestrates the discovery pipeline: search each keyword -> convert to
-    DealCandidate -> dedupe by filing_url -> classify_as_fintech safety
-    filter -> return clean list. Entirely free.
+    Tier 1: query TIER1_FORMS with each fintech keyword alone (form type
+    already guarantees these are real merger documents).
+
+    Tier 2: query TIER2_FORMS (8-K) with each (fintech keyword AND merger
+    phrase) combination, so noise like earnings releases is excluded at
+    the search level rather than guessed at afterward.
     """
     seen_urls: set[str] = set()
     candidates: list[DealCandidate] = []
 
+    # --- Tier 1: S-4 / DEFM14A, keyword alone is sufficient ---
     for keyword in FINTECH_KEYWORDS:
         hits = search_edgar_full_text(
-            query=keyword,
-            user_agent=user_agent,
-            start_date=start_date,
-            end_date=end_date,
-            max_results=max_results_per_keyword,
+            query=keyword, user_agent=user_agent, forms=TIER1_FORMS,
+            start_date=start_date, end_date=end_date,
+            max_results=max_results_per_query,
         )
         for hit in hits:
-            candidate = _hit_to_candidate(hit)
-            if candidate.filing_url in seen_urls:
-                continue
-            display_names = hit.get("_source", {}).get("display_names", [])
-            if not classify_as_fintech(display_names, keyword):
-                continue
-            seen_urls.add(candidate.filing_url)
-            candidates.append(candidate)
-
+            candidate = _hit_to_candidate(hit, match_tier="form_guaranteed")
+            if candidate.filing_url and candidate.filing_url not in seen_urls:
+                seen_urls.add(candidate.filing_url)
+                candidates.append(candidate)
         time.sleep(SEC_RATE_LIMIT_SECONDS)
 
+    # --- Tier 2: 8-K, require fintech keyword AND merger phrase together ---
+    for keyword in FINTECH_KEYWORDS:
+        for phrase in MERGER_SIGNAL_PHRASES:
+            compound_query = f'{keyword} "{phrase}"'
+            hits = search_edgar_full_text(
+                query=compound_query, user_agent=user_agent, forms=TIER2_FORMS,
+                start_date=start_date, end_date=end_date,
+                max_results=max_results_per_query,
+            )
+            for hit in hits:
+                candidate = _hit_to_candidate(hit, match_tier="keyword_filtered")
+                if candidate.filing_url and candidate.filing_url not in seen_urls:
+                    seen_urls.add(candidate.filing_url)
+                    candidates.append(candidate)
+            time.sleep(SEC_RATE_LIMIT_SECONDS)
+
     return candidates
+
 
 if __name__ == "__main__":
     import os
@@ -189,9 +197,9 @@ if __name__ == "__main__":
         start_date=date(2024, 1, 1),
         end_date=date.today(),
         user_agent=sec_user_agent,
-        max_results_per_keyword=20,
+        max_results_per_query=10,
     )
     print(f"Discovered {len(deals)} candidate fintech deals")
-    for d in deals[:10]:
-        print(f"  {d.form_type:8s}  {d.announcement_date}  {d.acquirer} / {d.target}")
-        
+    for d in deals[:15]:
+        print(f"  [{d.match_tier:16s}] {d.form_type:8s} {d.announcement_date}  "
+              f"{d.acquirer} / {d.target}")
