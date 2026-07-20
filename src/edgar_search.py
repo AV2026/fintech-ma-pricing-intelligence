@@ -1,17 +1,20 @@
 """
-Module 1 — SEC EDGAR Deal Discovery (v2 — tiered filtering)
+Module 1 — SEC EDGAR Deal Discovery (v3 — negative filtering + tighter Tier 1)
 
-Two-tier discovery, since raw keyword search is too noisy:
-
-  TIER 1 (form-guaranteed): S-4 and DEFM14A filings are, by SEC rule,
-  always merger/acquisition documents. A fintech keyword hit here is
-  reliably a real deal — no extra filtering needed.
-
-  TIER 2 (keyword-filtered): 8-Ks are used for everything (earnings,
-  exec changes, routine disclosures), so a fintech keyword alone isn't
-  enough. We additionally AND a merger-signal phrase into the query
-  itself, so EDGAR's own search only returns 8-Ks that mention BOTH a
-  fintech term AND actual merger language.
+Lessons from a real test run (v2):
+  - A single generic word like "payments" matches almost ANY merger
+    document's boilerplate ("payment of the merger consideration"), so
+    it was pulling in power utilities, metals companies, and biotech
+    reverse mergers that have nothing to do with fintech. Tier 1 now
+    only uses distinctive multi-word phrases or genuinely rare terms.
+  - Company names that are obviously wrong-industry (Pharmaceuticals,
+    Therapeutics, Oncology, Power & Light, Silica, etc.) are excluded
+    via NEGATIVE_KEYWORDS at zero extra network cost — the giveaway is
+    usually right there in the entity name.
+  - Duplicate rows per company (S-4/A amendments) are expected SEC
+    behavior, not a bug — collapsing them into one row per deal is
+    deferred to Module 2 (filing_parser.py), which will read the actual
+    filing content anyway.
 
 100% FREE — no API key required, just a descriptive User-Agent.
 """
@@ -27,6 +30,14 @@ EDGAR_FULL_TEXT_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
 
 TIER1_FORMS = ["S-4", "DEFM14A"]
 TIER2_FORMS = ["8-K"]
+
+TIER1_FINTECH_TERMS = [
+    '"payment processing"',
+    '"digital banking"',
+    "fintech",
+    "neobank",
+    '"lending platform"',
+]
 
 FINTECH_KEYWORDS = [
     "payments",
@@ -45,13 +56,20 @@ MERGER_SIGNAL_PHRASES = [
     "to be acquired",
 ]
 
+NEGATIVE_KEYWORDS = [
+    "pharmaceutical", "pharmaceuticals", "biopharma", "biopharmaceutical",
+    "biopharmaceuticals", "biosciences", "therapeutics", "oncology",
+    "power & light", "power and light", "electric", "silica", "mining",
+    "steel", "distilling", "distillery", "nuclear energy", "aerospace",
+    "helium", "chemical co",
+]
+
 SEC_RATE_LIMIT_SECONDS = 0.15
 RESULTS_PER_PAGE = 10
 
 
 @dataclass
 class DealCandidate:
-    """A single candidate M&A transaction discovered on EDGAR."""
     acquirer: Optional[str] = None
     target: Optional[str] = None
     announcement_date: Optional[str] = None
@@ -61,7 +79,7 @@ class DealCandidate:
     deal_status: Optional[str] = None
     cik_acquirer: Optional[str] = None
     cik_target: Optional[str] = None
-    match_tier: Optional[str] = None  # "form_guaranteed" or "keyword_filtered"
+    match_tier: Optional[str] = None
     raw_hit: dict = field(default_factory=dict)
 
 
@@ -78,7 +96,6 @@ def search_edgar_full_text(query: str, user_agent: str,
                             start_date: Optional[date] = None,
                             end_date: Optional[date] = None,
                             max_results: int = 50) -> list[dict]:
-    """Queries the EDGAR full-text search API, paginated, up to max_results."""
     _validate_user_agent(user_agent)
     headers = {"User-Agent": user_agent}
     all_hits: list[dict] = []
@@ -114,6 +131,12 @@ def search_edgar_full_text(query: str, user_agent: str,
     return all_hits[:max_results]
 
 
+def fails_negative_filter(display_names: list[str]) -> bool:
+    """True if any entity name contains an obvious wrong-industry term."""
+    haystack = " ".join(display_names).lower()
+    return any(neg in haystack for neg in NEGATIVE_KEYWORDS)
+
+
 def _hit_to_candidate(hit: dict, match_tier: str) -> DealCandidate:
     source = hit.get("_source", {})
     display_names = source.get("display_names", [])
@@ -145,32 +168,26 @@ def _hit_to_candidate(hit: dict, match_tier: str) -> DealCandidate:
 def discover_fintech_deals(start_date: date, end_date: date,
                             user_agent: str,
                             max_results_per_query: int = 20) -> list[DealCandidate]:
-    """
-    Tier 1: query TIER1_FORMS with each fintech keyword alone (form type
-    already guarantees these are real merger documents).
-
-    Tier 2: query TIER2_FORMS (8-K) with each (fintech keyword AND merger
-    phrase) combination, so noise like earnings releases is excluded at
-    the search level rather than guessed at afterward.
-    """
     seen_urls: set[str] = set()
     candidates: list[DealCandidate] = []
 
-    # --- Tier 1: S-4 / DEFM14A, keyword alone is sufficient ---
-    for keyword in FINTECH_KEYWORDS:
+    for term in TIER1_FINTECH_TERMS:
         hits = search_edgar_full_text(
-            query=keyword, user_agent=user_agent, forms=TIER1_FORMS,
+            query=term, user_agent=user_agent, forms=TIER1_FORMS,
             start_date=start_date, end_date=end_date,
             max_results=max_results_per_query,
         )
         for hit in hits:
+            source = hit.get("_source", {})
+            display_names = source.get("display_names", [])
+            if fails_negative_filter(display_names):
+                continue
             candidate = _hit_to_candidate(hit, match_tier="form_guaranteed")
             if candidate.filing_url and candidate.filing_url not in seen_urls:
                 seen_urls.add(candidate.filing_url)
                 candidates.append(candidate)
         time.sleep(SEC_RATE_LIMIT_SECONDS)
 
-    # --- Tier 2: 8-K, require fintech keyword AND merger phrase together ---
     for keyword in FINTECH_KEYWORDS:
         for phrase in MERGER_SIGNAL_PHRASES:
             compound_query = f'{keyword} "{phrase}"'
@@ -180,6 +197,10 @@ def discover_fintech_deals(start_date: date, end_date: date,
                 max_results=max_results_per_query,
             )
             for hit in hits:
+                source = hit.get("_source", {})
+                display_names = source.get("display_names", [])
+                if fails_negative_filter(display_names):
+                    continue
                 candidate = _hit_to_candidate(hit, match_tier="keyword_filtered")
                 if candidate.filing_url and candidate.filing_url not in seen_urls:
                     seen_urls.add(candidate.filing_url)
