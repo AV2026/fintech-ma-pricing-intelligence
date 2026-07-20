@@ -1,9 +1,8 @@
 """
 Module 6 — Database
 
-Normalized SQLite schema for the platform. All other modules read/write
-through this file rather than touching sqlite3 directly, so the schema
-stays the single source of truth.
+Normalized SQLite schema. All other modules read/write through this
+file rather than touching sqlite3 directly.
 """
 
 import sqlite3
@@ -16,18 +15,19 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS deals (
     deal_id             INTEGER PRIMARY KEY AUTOINCREMENT,
     acquirer            TEXT NOT NULL,
-    target              TEXT NOT NULL,
+    target              TEXT,
     announcement_date   TEXT,
     close_date          TEXT,
     deal_value          REAL,
     enterprise_value    REAL,
     premium_pct         REAL,
-    buyer_type          TEXT,          -- strategic / financial
+    buyer_type          TEXT,
     industry            TEXT,
     subsector           TEXT,
-    filing_url          TEXT,
+    filing_url          TEXT UNIQUE,
     form_type           TEXT,
-    deal_status         TEXT,          -- announced / completed / terminated
+    deal_status         TEXT,
+    match_tier          TEXT,
     created_at          TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -47,31 +47,31 @@ CREATE TABLE IF NOT EXISTS financials (
     ev_ebitda           REAL,
     debt_ebitda         REAL,
     net_debt            REAL,
-    consideration_type  TEXT,          -- cash / stock / mixed
-    target_public       INTEGER        -- 0/1 boolean
+    consideration_type  TEXT,
+    target_public       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ai_insights (
     insight_id              INTEGER PRIMARY KEY AUTOINCREMENT,
     deal_id                 INTEGER NOT NULL REFERENCES deals(deal_id),
     deal_rationale           TEXT,
-    strategic_objectives     TEXT,     -- JSON array as text
+    strategic_objectives     TEXT,
     revenue_synergies        TEXT,
     cost_synergies           TEXT,
     technology_synergies     TEXT,
     competitive_landscape    TEXT,
-    integration_risks        TEXT,     -- JSON array as text
-    board_concerns           TEXT,     -- JSON array as text
-    regulatory_risks         TEXT,     -- JSON array as text
+    integration_risks        TEXT,
+    board_concerns           TEXT,
+    regulatory_risks         TEXT,
     antitrust_concerns       TEXT,
     negotiation_timeline_summary TEXT,
     number_of_bidders        INTEGER,
     initial_offer            REAL,
     final_offer              REAL,
     price_negotiation_summary TEXT,
-    alternative_bidders      TEXT,     -- JSON array as text
+    alternative_bidders      TEXT,
     management_motivations   TEXT,
-    key_quotes                TEXT     -- JSON array as text
+    key_quotes                TEXT
 );
 
 CREATE TABLE IF NOT EXISTS timeline (
@@ -113,7 +113,6 @@ CREATE INDEX IF NOT EXISTS idx_timeline_deal_id ON timeline(deal_id);
 
 @contextmanager
 def get_connection(db_path: Path = DB_PATH):
-    """Context-managed sqlite3 connection with foreign keys enabled."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -126,43 +125,56 @@ def get_connection(db_path: Path = DB_PATH):
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    """Creates all tables/indexes if they do not already exist."""
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
 
 
 def insert_deal(conn, deal: dict) -> int:
-    """TODO: implement parameterized INSERT into deals, return deal_id."""
-    raise NotImplementedError
+    """
+    Inserts one deal row. Idempotent on filing_url: if a deal with the
+    same filing_url already exists, returns its existing deal_id instead
+    of inserting a duplicate (safe to re-run discovery repeatedly).
+    """
+    columns = ["acquirer", "target", "announcement_date", "filing_url",
+               "form_type", "deal_status", "match_tier"]
+    values = tuple(deal.get(c) for c in columns)
+    placeholders = ", ".join("?" for _ in columns)
+    col_list = ", ".join(columns)
+
+    cur = conn.execute(
+        f"INSERT OR IGNORE INTO deals ({col_list}) VALUES ({placeholders})",
+        values,
+    )
+    if cur.rowcount == 0:
+        existing = conn.execute(
+            "SELECT deal_id FROM deals WHERE filing_url = ?",
+            (deal.get("filing_url"),),
+        ).fetchone()
+        return existing["deal_id"] if existing else -1
+    return cur.lastrowid
+
+
+def count_deals(conn) -> int:
+    return conn.execute("SELECT COUNT(*) AS c FROM deals").fetchone()["c"]
 
 
 def insert_financials(conn, financials: dict) -> int:
-    """TODO: implement parameterized INSERT into financials."""
+    """TODO: implement once financial_extractor.py is built."""
     raise NotImplementedError
 
 
 def insert_ai_insights(conn, insights: dict) -> int:
-    """TODO: implement parameterized INSERT into ai_insights (JSON-encode list fields)."""
+    """TODO: implement once ai_extractor.py is built."""
     raise NotImplementedError
 
 
 def query_deals(conn, filters: dict) -> list[sqlite3.Row]:
-    """
-    TODO: implement dynamic WHERE-clause construction from a filters dict
-    for Module 8 (search engine): acquirer, target, industry, subsector,
-    deal_size range, premium range, year, growth, margin, buyer_type,
-    consideration_type, geography.
-    """
+    """TODO: implement dynamic filtering for the Module 8 search engine."""
     raise NotImplementedError
 
 
 def run_readonly_sql(conn, sql: str) -> list[sqlite3.Row]:
-    """
-    Executes an LLM-generated SQL query (Module 9) after validating it is
-    a single read-only SELECT statement. Raises on anything else.
-
-    TODO: implement validation (reject INSERT/UPDATE/DELETE/DROP/ATTACH/etc.)
-    """
+    """TODO: implement read-only validation for Module 9 NL->SQL search."""
     raise NotImplementedError
 
 
